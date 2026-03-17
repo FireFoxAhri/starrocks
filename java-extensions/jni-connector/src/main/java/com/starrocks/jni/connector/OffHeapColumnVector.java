@@ -582,6 +582,43 @@ public class OffHeapColumnVector {
         }
     }
 
+    // ===== Bulk load support APIs =====
+
+    /**
+     * Set the number of elements appended (for bulk loading).
+     */
+    public void setElementsAppended(int count) {
+        this.elementsAppended = count;
+    }
+
+    /**
+     * Set the number of nulls (for bulk loading).
+     */
+    public void setNumNulls(int count) {
+        this.numNulls = count;
+    }
+
+    /**
+     * Get a child column vector by index (for bulk loading of variable-width types).
+     */
+    public OffHeapColumnVector getChildColumn(int index) {
+        return childColumns[index];
+    }
+
+    /**
+     * Ensure the column has at least the given capacity (for bulk loading).
+     */
+    public void ensureCapacity(int requiredCapacity) {
+        reserve(requiredCapacity);
+    }
+
+    /**
+     * Get the current capacity.
+     */
+    public int getCapacity() {
+        return capacity;
+    }
+
     OffHeapColumnVector getMapKeyColumnVector() {
         if (type.isMapKeySelected()) {
             return childColumns[0];

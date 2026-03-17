@@ -29,9 +29,12 @@ import com.aliyun.odps.table.read.TableBatchReadSession;
 import com.aliyun.odps.table.read.split.InputSplit;
 import com.aliyun.odps.table.read.split.impl.IndexedInputSplit;
 import com.aliyun.odps.table.read.split.impl.RowRangeInputSplit;
+import com.aliyun.odps.type.TypeInfo;
 import com.aliyun.odps.utils.StringUtils;
 import com.starrocks.jni.connector.ColumnType;
 import com.starrocks.jni.connector.ConnectorScanner;
+import com.starrocks.jni.connector.OffHeapColumnVector;
+import com.starrocks.jni.connector.OffHeapTable;
 import com.starrocks.jni.connector.ScannerHelper;
 import com.starrocks.utils.loader.ThreadContextClassLoader;
 import org.apache.arrow.vector.FieldVector;
@@ -158,41 +161,97 @@ public class OdpsSplitScanner extends ConnectorScanner {
     @Override
     public int getNext() throws IOException {
         try (ThreadContextClassLoader ignored = new ThreadContextClassLoader(classLoader)) {
-            if (reader.hasNext()) {
-                VectorSchemaRoot vectorSchemaRoot = reader.get();
-                List<FieldVector> fieldVectors = vectorSchemaRoot.getFieldVectors();
-                ArrowVectorAccessor[] columnAccessors = new ArrowVectorAccessor[requireColumns.length];
-                List<Field> fields = vectorSchemaRoot.getSchema().getFields();
-                for (int i = 0; i < fieldVectors.size(); i++) {
-                    String filedName = fields.get(i).getName();
-                    int fieldIndex = nameIndexMap.get(filedName);
-                    columnAccessors[i] =
-                            OdpsTypeUtils.createColumnVectorAccessor(fieldVectors.get(i),
-                                    requireColumns[fieldIndex].getTypeInfo());
-                }
-                for (int rowId = 0; rowId < fieldVectors.size(); rowId++) {
-                    String filedName = fields.get(rowId).getName();
-                    int fieldIndex = nameIndexMap.get(filedName);
-                    for (int index = 0; index < vectorSchemaRoot.getRowCount(); index++) {
-                        Object data =
-                                OdpsTypeUtils.getData(columnAccessors[rowId], requireColumns[fieldIndex].getTypeInfo(),
-                                        index);
-                        if (data == null) {
-                            appendData(fieldIndex, null);
-                        } else {
-                            appendData(fieldIndex,
-                                    new OdpsColumnValue(data, requireColumns[fieldIndex].getTypeInfo(), timezone));
-                        }
-                    }
-                }
-                return vectorSchemaRoot.getRowCount();
+            if (!reader.hasNext()) {
+                return 0;
             }
-            return 0;
+            VectorSchemaRoot vectorSchemaRoot = reader.get();
+            int rowCount = vectorSchemaRoot.getRowCount();
+            if (rowCount == 0) {
+                return 0;
+            }
+
+            List<FieldVector> fieldVectors = vectorSchemaRoot.getFieldVectors();
+            List<Field> fields = vectorSchemaRoot.getSchema().getFields();
+            OffHeapTable table = getOffHeapTable();
+
+            for (int i = 0; i < fieldVectors.size(); i++) {
+                FieldVector arrowVector = fieldVectors.get(i);
+                String fieldName = fields.get(i).getName();
+                int fieldIndex = nameIndexMap.get(fieldName);
+                OffHeapColumnVector offHeapVector = table.vectors[fieldIndex];
+                TypeInfo typeInfo = requireColumns[fieldIndex].getTypeInfo();
+                copyColumn(arrowVector, offHeapVector, typeInfo, fieldIndex, rowCount);
+            }
+
+            return rowCount;
         } catch (Exception e) {
             close();
             String msg = "Failed to get the next off-heap table chunk of odps: ";
             LOG.error("{}{}", msg, e.getMessage(), e);
             throw new IOException(msg + e.getMessage(), e);
+        }
+    }
+
+    private void copyColumn(FieldVector arrowVector, OffHeapColumnVector offHeapVector,
+                             TypeInfo typeInfo, int fieldIndex, int numRows) {
+        switch (typeInfo.getOdpsType()) {
+            case TINYINT:
+            case SMALLINT:
+            case INT:
+            case BIGINT:
+            case FLOAT:
+            case DOUBLE:
+                OdpsColumnBulkCopier.copyFixedWidthColumn(arrowVector, offHeapVector, numRows);
+                break;
+            case BOOLEAN:
+                OdpsColumnBulkCopier.batchConvertBoolean(arrowVector, offHeapVector, numRows);
+                break;
+            case DATE:
+                OdpsColumnBulkCopier.batchConvertDate(arrowVector, offHeapVector, numRows);
+                break;
+            case DATETIME:
+            case TIMESTAMP:
+                OdpsColumnBulkCopier.batchConvertTimestamp(arrowVector, offHeapVector, numRows);
+                break;
+            case DECIMAL:
+                copyDecimalColumn(arrowVector, offHeapVector, fieldIndex, numRows);
+                break;
+            case STRING:
+            case VARCHAR:
+            case JSON:
+            case BINARY:
+                OdpsColumnBulkCopier.copyVariableWidthColumn(arrowVector, offHeapVector, numRows);
+                break;
+            default:
+                // CHAR, ARRAY, MAP, STRUCT — fallback to per-value path
+                fallbackCopyColumn(arrowVector, typeInfo, fieldIndex, numRows);
+                break;
+        }
+    }
+
+    private void copyDecimalColumn(FieldVector arrowVector, OffHeapColumnVector offHeapVector,
+                                    int fieldIndex, int numRows) {
+        ColumnType ct = requiredTypes[fieldIndex];
+        if (ct.getTypeValue() == ColumnType.TypeValue.DECIMAL128) {
+            OdpsColumnBulkCopier.copyDecimal128Column(arrowVector, offHeapVector, numRows);
+        } else if (ct.getTypeValue() == ColumnType.TypeValue.DECIMAL64) {
+            OdpsColumnBulkCopier.convertDecimal64Column(arrowVector, offHeapVector, numRows);
+        } else {
+            // STRING-mapped decimal (precision > 38) or other fallback
+            fallbackCopyColumn(arrowVector, requireColumns[fieldIndex].getTypeInfo(), fieldIndex, numRows);
+        }
+    }
+
+    private void fallbackCopyColumn(FieldVector arrowVector, TypeInfo typeInfo, int fieldIndex, int numRows) {
+        ArrowVectorAccessor accessor =
+                OdpsTypeUtils.createColumnVectorAccessor(arrowVector, typeInfo);
+        for (int row = 0; row < numRows; row++) {
+            Object data = OdpsTypeUtils.getData(accessor, typeInfo, row);
+            if (data == null) {
+                appendData(fieldIndex, null);
+            } else {
+                appendData(fieldIndex, new OdpsColumnValue(data, typeInfo, timezone));
+            }
         }
     }
 
